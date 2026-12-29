@@ -1,0 +1,69 @@
+name: build-fork-app-image
+
+on:
+  push:
+    branches: ["deploy/mcp-blank-header"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-fork-app-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-app:
+    name: Build and publish app image (linux/amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - id: repo
+        shell: bash
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}/app" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - id: build
+        uses: ./.github/actions/build-native-image
+        with:
+          name: app
+          arch: amd64
+          context: .
+          dockerfile: infra/compose/Dockerfile
+
+      - name: Tag published app digest
+        env:
+          IMAGE: ${{ steps.repo.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAG: sha-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" == sha256:* ]] || { echo "Missing image digest: $DIGEST" >&2; exit 1; }
+          docker buildx imagetools create \
+            --tag "${IMAGE}:${TAG}" \
+            --tag "${IMAGE}:mcp-blank-header" \
+            "${IMAGE}@${DIGEST}"
+          docker buildx imagetools inspect "${IMAGE}:${TAG}"
+          {
+            echo "### App image published"
+            echo "- \`${IMAGE}:${TAG}\`"
+            echo "- \`${IMAGE}:mcp-blank-header\`"
+            echo "- Digest: \`${DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
