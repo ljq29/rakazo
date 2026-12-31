@@ -32,6 +32,7 @@ import { approvalEffectKey } from "@rakazo/core/node/approval-effect-key";
 import { recordSecurityEvent } from "../account/security-events.js";
 import {
   currentBatchStandingApproval,
+  lockStandingApprovalServer,
   saveStandingApprovals,
   storedBatchActions,
 } from "../bots/approval-settings.js";
@@ -44,6 +45,7 @@ import {
   readJsonColumn,
   reportJsonColumnOnce,
 } from "../database/json-column.js";
+import { lockRows } from "../database/row-locks.js";
 import {
   THREAD_LOCK_TRANSACTION_OPTIONS,
   withTransactionRetry,
@@ -208,14 +210,15 @@ async function commitAnswerRunInput(
   tx: Prisma.TransactionClient,
   input: AnswerRunInput,
   runSecretWriter?: RunSecretWriter,
-): Promise<{
-  threadId: string;
-  seq: number;
-  approval?: { decision: string; effectKind: string; effectId: string };
-} | null> {
-  // Thread row first, then run rows — the same order as clearThread and finalizeRun, so a
-  // concurrent clear cannot deadlock against this transaction.
-  await tx.$queryRaw`SELECT id FROM threads WHERE id = ${input.threadId} FOR UPDATE`;
+) {
+  if (runSecretWriter && !input.dismiss) await lockRows(tx, { user: input.answeredByUserId });
+  if (input.answer === "always" || input.answer === ALLOW_ANY_SITE_ANSWER) {
+    await lockStandingApprovalServer(tx, input, (msg) => {
+      const ask = pendingAskIn(msg)?.ask;
+      return ask && isApprovalAskBlock(ask) ? ask : undefined;
+    });
+  }
+  await lockRows(tx, { threads: input.threadId });
   const run = await tx.run.findFirst({
     where: {
       id: input.runId,
@@ -888,9 +891,7 @@ export async function pauseRunForInput(
   const requestThreadId = input.requestThreadId ?? input.threadId;
   const committed = await withTransactionRetry(() =>
     prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-      // Thread row first, then run rows — the same order as clearThread and finalizeRun, so a
-      // concurrent clear cannot deadlock against this transaction.
-      await tx.$queryRaw`SELECT id FROM threads WHERE id = ${requestThreadId} FOR UPDATE`;
+      await lockRows(tx, { threads: requestThreadId });
       const paused = await tx.run.updateMany({
         where: {
           id: input.runId,
